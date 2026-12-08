@@ -1,13 +1,15 @@
-"""FastAPI backend for 'You're My Only Heart' using Groq (openai/gpt-oss-120b)."""
+"""FastAPI backend for 'You're My Only Heart' using Groq (openai/gpt-oss-120b with 20b fallback)."""
 
 import json
+import logging
 import os
 import re
+import time
 from collections import defaultdict
-from typing import Optional
+from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from groq import APIConnectionError, APIStatusError, APITimeoutError, Groq, RateLimitError
 from pydantic import BaseModel, Field
@@ -16,10 +18,24 @@ from prompts import build_system_prompt
 
 load_dotenv()
 
-GROQ_MODEL = "openai/gpt-oss-120b"
-MAX_HISTORY_EXCHANGES = 20  # 20 user+assistant pairs per session_id
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("ymoh.backend")
 
-app = FastAPI(title="You're My Only Heart Backend", version="2.0.0")
+PRIMARY_MODEL = "openai/gpt-oss-120b"
+FALLBACK_MODEL = "openai/gpt-oss-20b"
+GROQ_MODEL = PRIMARY_MODEL  # kept for /health compatibility
+
+MAX_HISTORY_MESSAGES = 8      # Last 8 messages (4 user+assistant exchanges)
+DAY_CARRYOVER_MESSAGES = 2    # On day transition, keep at most 1 brief exchange; prior facts live in `recovered`
+MAX_STORED_MSG_CHARS = 500
+MAX_COMPLETION_TOKENS = 1024
+PRIMARY_TIMEOUT_SECONDS = 12.0
+FALLBACK_TIMEOUT_SECONDS = 15.0
+
+app = FastAPI(title="You're My Only Heart Backend", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -55,6 +71,11 @@ class NarrativeContext(BaseModel):
     recovered: list[RecoveredMemory] = Field(default_factory=list)
 
 
+class ChatHistoryItem(BaseModel):
+    role: str = "user"
+    content: str = ""
+
+
 class ChatRequest(BaseModel):
     message: str
     session_id: str = "default"
@@ -62,6 +83,7 @@ class ChatRequest(BaseModel):
     messages_left: int = 10
     completed_objectives: list[str] = Field(default_factory=list)
     context: Optional[NarrativeContext] = None
+    history: Optional[list[ChatHistoryItem]] = None  # optional; always trimmed to MAX_HISTORY_MESSAGES
 
 
 # ---------- Response Models (matches Assets/Script/ChatModel.cs) ----------
@@ -89,6 +111,7 @@ class ChatResponse(BaseModel):
 # ---------- In-Memory Session Store ----------
 
 session_histories: dict[str, list[dict[str, str]]] = defaultdict(list)
+session_days: dict[str, int] = {}
 
 
 def _get_groq_client() -> Groq:
@@ -101,13 +124,16 @@ def _get_groq_client() -> Groq:
     return Groq(api_key=api_key)
 
 
-def _extract_json_object(raw_text: str) -> dict:
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parse JSON safely, stripping markdown fences if the model included any."""
     text = (raw_text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text).strip()
-    return json.loads(text)
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON root must be an object")
+    return parsed
 
 
 def _clamp_int(val: object, default: int = 50) -> int:
@@ -115,6 +141,73 @@ def _clamp_int(val: object, default: int = 50) -> int:
         return max(0, min(100, int(val)))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
+
+
+def _clip_text(text: str, max_chars: int = MAX_STORED_MSG_CHARS) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+def _format_assistant_history(content: str) -> str:
+    """Keep assistant history turns in JSON format so gpt-oss-120b never drifts into plain text."""
+    clipped = _clip_text(content)
+    if clipped.startswith("{") and clipped.endswith("}"):
+        return clipped
+    return json.dumps({"reply": clipped}, ensure_ascii=False)
+
+
+def _sanitize_history(items: list[dict[str, str]], limit: int = MAX_HISTORY_MESSAGES) -> list[dict[str, str]]:
+    """Keep only valid user/assistant turns, clipped in length and capped to `limit`."""
+    cleaned: list[dict[str, str]] = []
+    for item in items[-limit:]:
+        role = item.get("role", "")
+        content = _clip_text(item.get("content", ""))
+        if role == "user" and content:
+            cleaned.append({"role": "user", "content": content})
+        elif role == "assistant" and content:
+            cleaned.append({"role": "assistant", "content": _format_assistant_history(content)})
+    return cleaned[-limit:]
+
+
+def _call_groq_json(
+    client: Groq,
+    model: str,
+    messages: list[dict[str, str]],
+    timeout_seconds: float,
+) -> tuple[dict[str, Any], int, int]:
+    """Call Groq chat completions and return (parsed_json, prompt_tokens, completion_tokens).
+
+    Raises ValueError on empty/invalid JSON or missing reply so caller can fall back.
+    """
+    completion = client.with_options(
+        timeout=timeout_seconds,
+        max_retries=0,
+    ).chat.completions.create(
+        model=model,
+        messages=messages,  # type: ignore[arg-type]
+        temperature=0.4,
+        max_completion_tokens=MAX_COMPLETION_TOKENS,
+        reasoning_effort="low",
+        extra_body={"include_reasoning": False},
+        response_format={"type": "json_object"},
+    )
+
+    usage = getattr(completion, "usage", None)
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+
+    raw_content = (completion.choices[0].message.content or "").strip()
+    if not raw_content:
+        raise ValueError(f"{model} returned empty content")
+
+    parsed = _extract_json_object(raw_content)
+    reply_text = str(parsed.get("reply") or "").strip()
+    if not reply_text:
+        raise ValueError(f"{model} returned JSON without a non-empty 'reply' field")
+
+    return parsed, prompt_tokens, completion_tokens
 
 
 # ---------- Endpoints ----------
@@ -126,17 +219,24 @@ def root() -> dict[str, str]:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "healthy", "model": GROQ_MODEL}
+    return {
+        "status": "healthy",
+        "model": PRIMARY_MODEL,
+        "fallback_model": FALLBACK_MODEL,
+    }
 
 
 @app.post("/reset_all")
 def reset_all() -> dict[str, str]:
     session_histories.clear()
+    session_days.clear()
     return {"status": "cleared"}
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest) -> ChatResponse:
+def chat(req: ChatRequest, response: Response) -> ChatResponse:
+    started_at = time.perf_counter()
+
     player_message = (req.message or "").strip()
     if not player_message:
         raise HTTPException(status_code=400, detail="message must not be empty")
@@ -144,8 +244,26 @@ def chat(req: ChatRequest) -> ChatResponse:
     session_id = (req.session_id or "default").strip() or "default"
     system_prompt = build_system_prompt(req.day, req.messages_left, req.context)
 
-    history = session_histories[session_id]
-    recent_history = history[-(MAX_HISTORY_EXCHANGES * 2) :]
+    # Detect day transition (e.g. Day 1 -> Day 2) and trim stale prior-day chatter
+    # since prior-day facts are already injected via `context.recovered`.
+    prev_day = session_days.get(session_id)
+    if prev_day is not None and prev_day != req.day:
+        session_histories[session_id] = session_histories[session_id][-DAY_CARRYOVER_MESSAGES:]
+        logger.info(
+            "Day transition detected for session=%s (day %d -> %d); trimmed server history to %d msgs",
+            session_id,
+            prev_day,
+            req.day,
+            len(session_histories[session_id]),
+        )
+    session_days[session_id] = req.day
+
+    # If the client sent explicit history, cap it to MAX_HISTORY_MESSAGES; otherwise use server store.
+    if req.history:
+        incoming = [{"role": h.role, "content": h.content} for h in req.history]
+        recent_history = _sanitize_history(incoming, limit=MAX_HISTORY_MESSAGES)
+    else:
+        recent_history = _sanitize_history(session_histories[session_id], limit=MAX_HISTORY_MESSAGES)
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -155,33 +273,56 @@ def chat(req: ChatRequest) -> ChatResponse:
 
     client = _get_groq_client()
 
-    try:
-        completion = client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=messages,
-            temperature=0.4,
-            max_completion_tokens=650,
-            reasoning_effort="low",
-            response_format={"type": "json_object"},
-        )
-    except RateLimitError as exc:
-        raise HTTPException(status_code=429, detail=f"Groq rate limit: {exc}") from exc
-    except (APITimeoutError, APIConnectionError) as exc:
-        raise HTTPException(status_code=504, detail=f"Groq connection/timeout: {exc}") from exc
-    except APIStatusError as exc:
-        status = exc.status_code if 400 <= exc.status_code < 600 else 502
-        raise HTTPException(status_code=status, detail=f"Groq API error: {exc}") from exc
+    model_used = PRIMARY_MODEL
+    fallback_used = False
+    parsed: Optional[dict[str, Any]] = None
+    prompt_tokens = 0
+    completion_tokens = 0
 
-    raw_content = (completion.choices[0].message.content or "").strip()
+    try:
+        parsed, prompt_tokens, completion_tokens = _call_groq_json(
+            client, PRIMARY_MODEL, messages, PRIMARY_TIMEOUT_SECONDS
+        )
+    except (RateLimitError, APITimeoutError, APIConnectionError, APIStatusError, ValueError, json.JSONDecodeError) as primary_exc:
+        primary_elapsed = time.perf_counter() - started_at
+        logger.warning(
+            "Primary model %s failed on day=%d session=%s after %.2fs (%s: %s) -> falling back to %s",
+            PRIMARY_MODEL,
+            req.day,
+            session_id,
+            primary_elapsed,
+            type(primary_exc).__name__,
+            primary_exc,
+            FALLBACK_MODEL,
+        )
+        model_used = FALLBACK_MODEL
+        fallback_used = True
+        try:
+            parsed, prompt_tokens, completion_tokens = _call_groq_json(
+                client, FALLBACK_MODEL, messages, FALLBACK_TIMEOUT_SECONDS
+            )
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail=f"Groq rate limit (primary & fallback): {exc}") from exc
+        except (APITimeoutError, APIConnectionError) as exc:
+            raise HTTPException(status_code=504, detail=f"Groq connection/timeout (primary & fallback): {exc}") from exc
+        except APIStatusError as exc:
+            status = exc.status_code if 400 <= exc.status_code < 600 else 502
+            raise HTTPException(status_code=status, detail=f"Groq API error (primary & fallback): {exc}") from exc
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.error("Fallback model %s also returned invalid JSON: %s", FALLBACK_MODEL, exc)
+            parsed = {
+                "reply": "...the screen flickers softly. Say that again, please?",
+                "objectives_hit": [],
+                "analysis": {"intent": "chat", "important": False},
+                "emotion": {"trust": 50, "stability": 45, "emotion": "confused"},
+                "memory_saved": "",
+            }
+
+    assert parsed is not None
 
     open_ids = {
         obj.id for obj in (req.context.open_objectives if req.context else []) if obj.id
     }
-
-    try:
-        parsed = _extract_json_object(raw_content)
-    except (json.JSONDecodeError, ValueError):
-        parsed = {"reply": raw_content}
 
     reply_text = str(parsed.get("reply") or "").strip()
     if not reply_text:
@@ -207,11 +348,34 @@ def chat(req: ChatRequest) -> ChatResponse:
 
     memory_saved = str(parsed.get("memory_saved") or "")
 
-    # Save turn to session history
-    history.append({"role": "user", "content": player_message})
-    history.append({"role": "assistant", "content": reply_text})
-    if len(history) > MAX_HISTORY_EXCHANGES * 2:
-        session_histories[session_id] = history[-(MAX_HISTORY_EXCHANGES * 2) :]
+    # Save turn to session history (assistant as compact JSON to preserve JSON-mode adherence)
+    updated_history = [
+        *recent_history,
+        {"role": "user", "content": _clip_text(player_message)},
+        {"role": "assistant", "content": _format_assistant_history(reply_text)},
+    ]
+    session_histories[session_id] = updated_history[-MAX_HISTORY_MESSAGES:]
+
+    elapsed_s = time.perf_counter() - started_at
+    logger.info(
+        "POST /chat day=%d session=%s model=%s fallback=%s elapsed=%.2fs "
+        "prompt_tokens=%d completion_tokens=%d history_msgs=%d",
+        req.day,
+        session_id,
+        model_used,
+        fallback_used,
+        elapsed_s,
+        prompt_tokens,
+        completion_tokens,
+        len(recent_history),
+    )
+
+    # Expose telemetry in HTTP headers without altering Unity's ChatResponse JSON schema
+    response.headers["X-Model-Used"] = model_used
+    response.headers["X-Fallback-Used"] = "true" if fallback_used else "false"
+    response.headers["X-Response-Time-Sec"] = f"{elapsed_s:.3f}"
+    response.headers["X-Prompt-Tokens"] = str(prompt_tokens)
+    response.headers["X-Completion-Tokens"] = str(completion_tokens)
 
     return ChatResponse(
         reply=reply_text,
